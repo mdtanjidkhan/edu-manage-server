@@ -2901,6 +2901,104 @@ app.get("/api/student/fees", verifyToken, async (req, res) => {
 });
 
 
+// ৮. New Secure Endpoint: GET /api/student/payments (Payment History)
+app.get("/api/student/payments", verifyToken, async (req, res) => {
+  try {
+    const userEmail = req.user?.email;
+    const payments = await paymentsCollection.find({ studentEmail: userEmail }).sort({ createdAt: -1 }).toArray();
+
+    return res.status(200).json({
+      success: true,
+      data: payments
+    });
+  } catch (error) {
+    console.error("Student Payments History Error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+});
+
+
+// ৯. New Secure Endpoint: GET /api/student/summary (Fee Summary & Category Breakdown)
+app.get("/api/student/summary", verifyToken, async (req, res) => {
+  try {
+    const userEmail = req.user?.email;
+    const student = await usersCollection.findOne({ email: userEmail });
+
+    if (!student || !student.class) {
+      return res.status(400).json({ success: false, message: "Student profile not found." });
+    }
+
+    const { class: studentClass, group: studentGroup } = student;
+    let query = { className: studentClass };
+
+    if (studentClass === "Class 9" || studentClass === "Class 10") {
+      if (studentGroup) {
+        query.group = { $in: [studentGroup, "All"] };
+      }
+    } else {
+      query.group = { $in: ["General", "All", "N/A"] };
+    }
+
+    // Assigned fees for this student
+    const assignedFees = await feesCollection.find(query).toArray();
+    const studentPayments = await paymentsCollection.find({ studentEmail: userEmail }).toArray();
+
+    let totalFees = 0;
+    let totalPaid = 0;
+    const categoryMap = {};
+
+    // Calculate Total Assigned Fees & Category Breakdown
+    assignedFees.forEach(fee => {
+      const amt = Number(fee.amount || 0);
+      const cat = fee.category || "General";
+      totalFees += amt;
+
+      if (!categoryMap[cat]) {
+        categoryMap[cat] = { category: cat, assigned: 0, paid: 0, due: 0 };
+      }
+      categoryMap[cat].assigned += amt;
+    });
+
+    // Calculate Total Paid (Only approved/completed payments)
+    studentPayments.forEach(payment => {
+      const status = payment.status ? payment.status.toLowerCase() : '';
+      const amt = Number(payment.amount || 0);
+      const cat = payment.category || "General";
+
+      if (status === 'approved' || status === 'completed' || status === 'paid') {
+        totalPaid += amt;
+        if (categoryMap[cat]) {
+          categoryMap[cat].paid += amt;
+        } else {
+          categoryMap[cat] = { category: cat, assigned: 0, paid: amt, due: 0 };
+        }
+      }
+    });
+
+    // Calculate Due per category
+    Object.keys(categoryMap).forEach(cat => {
+      categoryMap[cat].due = Math.max(0, categoryMap[cat].assigned - categoryMap[cat].paid);
+    });
+
+    const totalDue = Math.max(0, totalFees - totalPaid);
+
+    return res.status(200).json({
+      success: true,
+      summary: {
+        totalFees,
+        totalPaid,
+        totalDue,
+        categoryBreakdown: Object.values(categoryMap)
+      }
+    });
+  } catch (error) {
+    console.error("Student Summary Error:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+});
+
+
+
 // ২. Secure Endpoint: POST /api/student/pay
 
 app.post("/api/student/pay", verifyToken, async (req, res) => {
