@@ -78,6 +78,8 @@ async function run() {
     const paymentsCollection = db.collection("payments");
     const admissionCollection = db.collection("admission");
     const notificationsCollection = db.collection("notifications");
+    const libraryCategoryCollection = db.collection("libraryCategoryCollection");
+    const libraryCollection = db.collection("libraryCollection");
 
 async function generateApplicationId() {
   const currentYear = new Date().getFullYear();
@@ -105,6 +107,28 @@ async function createNotification({ recipientRole, recipientEmail, targetClass, 
     console.error("Notification creation error:", err);
   }
 }
+
+async function setupLibraryIndexes() {
+  try {
+    // ১. ক্যাটেগরি কালেকশনের জন্য ইউনিক ইনডেক্স (ডুপ্লিকেট নাম বা স্লাগ প্রিভেন্ট করার জন্য)
+    await libraryCategoryCollection.createIndex({ name: 1 }, { unique: true });
+    await libraryCategoryCollection.createIndex({ slug: 1 }, { unique: true });
+
+    // ২. লাইব্রেরি কালেকশনের জন্য ইনডেক্স (ফাস্ট কুয়েরি ও ফিল্টারিংয়ের জন্য)
+    await libraryCollection.createIndex({ categoryId: 1 });
+    await libraryCollection.createIndex({ className: 1 });
+    
+    // ৩. টাইটেল এবং অথরের ওপর টেক্সট ইনডেক্স (সার্চ অপ্টিমাইজেশনের জন্য)
+    await libraryCollection.createIndex({ title: "text", author: "text" });
+
+    console.log("Digital Library collections and indexes initialized successfully.");
+  } catch (error) {
+    console.error("Error setting up library indexes:", error);
+  }
+}
+
+// কানেকশন সাকসেসফুল হওয়ার পর এটি কল করতে হবে
+setupLibraryIndexes();
 
 
     //  TASK 1.1: ADMIN STATS API
@@ -1317,9 +1341,96 @@ app.get("/api/teacher/routine/:teacherEmail", async (req, res) => {
 // 1. POST: Create or Update (Upsert) Marks
 
 
+// app.post('/api/teacher/marks', verifyToken, async (req, res) => {
+//   try {
+//     const { classId, examType, subjectName, marks, teacherEmail } = req.body;
+//     if (!classId || !examType || !subjectName || !marks || !Array.isArray(marks) || marks.length === 0) {
+//       return res.status(400).json({ success: false, message: "Required fields missing or invalid marks payload" });
+//     }
+
+//     if (!teacherEmail) {
+//       return res.status(400).json({ success: false, message: "Teacher email is required. Please log in again." });
+//     }
+//     const teacher = await usersCollection.findOne({ email: teacherEmail });
+//     if (!teacher) {
+//       return res.status(404).json({ success: false, message: "Teacher account not found in database" });
+//     }
+
+//     const existingMark = await marksCollection.findOne({
+//       classId,
+//       examType,
+//       subjectName,
+//       status: "Published",
+//       editPermitted: { $ne: true }
+//     });
+
+//     if (existingMark) {
+//       return res.status(403).json({
+//         success: false,
+//         message: "Marks are already published by admin. Request admin permission to edit."
+//       });
+//     }
+
+//     // ২. MongoDB Bulk Write Operation
+//     const operations = marks.map((item) => ({
+//       updateOne: {
+//         filter: {
+//           studentId: item.studentId,
+//           classId,
+//           examType,
+//           subjectName
+//         },
+//         update: {
+//           $set: {
+//             studentId: item.studentId,
+//             studentName: item.studentName || "N/A",
+//             roll: item.roll || "N/A",
+//             group: item.group || "General",
+//             classId,
+//             examType,
+//             subjectName,
+//             teacherEmail: teacher.email, 
+//             teacherName: teacher.name || "", 
+//             obtainedMarks: Number(item.obtainedMarks) || 0,
+//             status: "Unpublished",
+//             editPermitted: false,
+//             updatedAt: new Date()
+//           }
+//         },
+//         upsert: true
+//       }
+//     }));
+
+//     await marksCollection.bulkWrite(operations);
+
+
+//     const admins = await usersCollection.find({ role: "admin" }).toArray();
+//     for (const admin of admins) {
+//       if (admin?.email) {
+//         await createNotification({
+//           recipientRole: "admin",
+//           recipientEmail: admin.email,
+//           targetClass: classId,
+//           title: "New Marks Submitted ",
+//           message: `${teacher.name || "A teacher"} submitted ${subjectName} marks for ${classId} (${examType}) for review.`,
+//           type: "mark_submission",
+//           link: "/dashboard/admin/results" 
+//         });
+//       }
+//     }
+
+//     res.status(200).json({ success: true, message: "Marks saved/updated successfully!" });
+//   } catch (error) {
+//     console.error("Error saving marks:", error);
+//     res.status(500).json({ success: false, message: "Failed to save marks" });
+//   }
+// });
+
+
 app.post('/api/teacher/marks', verifyToken, async (req, res) => {
   try {
     const { classId, examType, subjectName, marks, teacherEmail } = req.body;
+    
     if (!classId || !examType || !subjectName || !marks || !Array.isArray(marks) || marks.length === 0) {
       return res.status(400).json({ success: false, message: "Required fields missing or invalid marks payload" });
     }
@@ -1327,11 +1438,33 @@ app.post('/api/teacher/marks', verifyToken, async (req, res) => {
     if (!teacherEmail) {
       return res.status(400).json({ success: false, message: "Teacher email is required. Please log in again." });
     }
+
     const teacher = await usersCollection.findOne({ email: teacherEmail });
     if (!teacher) {
       return res.status(404).json({ success: false, message: "Teacher account not found in database" });
     }
 
+    // ১. সিকিউরিটি চেক: রুটিনে সত্যিই টিচারের এই ক্লাসে এই সাবজেক্ট অ্যাসাইন করা আছে কিনা
+    const classRegex = new RegExp(`^${classId.trim()}$`, "i");
+    const subjectRegex = new RegExp(`^${subjectName.trim()}$`, "i");
+
+    const assignedRoutine = await routineCollection.findOne({
+      classId: classRegex,
+      subjectName: subjectRegex,
+      $or: [
+        { teacherId: teacher.email },
+        { teacherEmail: teacher.email }
+      ]
+    });
+
+    if (!assignedRoutine) {
+      return res.status(403).json({
+        success: false,
+        message: `You are not assigned to teach ${subjectName} for ${classId} in the class routine.`
+      });
+    }
+
+    // ২. এডমিন অলরেডি মার্কস পাবলিশ করে থাকলে এবং এডিট পারমিশন না থাকলে ব্লক করা
     const existingMark = await marksCollection.findOne({
       classId,
       examType,
@@ -1347,7 +1480,7 @@ app.post('/api/teacher/marks', verifyToken, async (req, res) => {
       });
     }
 
-    // ২. MongoDB Bulk Write Operation
+    // ৩. MongoDB Bulk Write Operation
     const operations = marks.map((item) => ({
       updateOne: {
         filter: {
@@ -1379,7 +1512,7 @@ app.post('/api/teacher/marks', verifyToken, async (req, res) => {
 
     await marksCollection.bulkWrite(operations);
 
-
+    // ৪. এডমিনদের নোটিফিকেশন পাঠানো
     const admins = await usersCollection.find({ role: "admin" }).toArray();
     for (const admin of admins) {
       if (admin?.email) {
@@ -1387,7 +1520,7 @@ app.post('/api/teacher/marks', verifyToken, async (req, res) => {
           recipientRole: "admin",
           recipientEmail: admin.email,
           targetClass: classId,
-          title: "New Marks Submitted ",
+          title: "New Marks Submitted",
           message: `${teacher.name || "A teacher"} submitted ${subjectName} marks for ${classId} (${examType}) for review.`,
           type: "mark_submission",
           link: "/dashboard/admin/results" 
@@ -1424,8 +1557,39 @@ app.get('/api/teacher/marks', async (req, res) => {
   }
 });
 
+app.get('/api/routine/subjects', async (req, res) => {
+  try {
+    const { classId, teacherEmail } = req.query;
+    const query = {};
 
-// 3. DELETE: Clear Marks for Specific Exam & Subject
+    if (classId) {
+      query.classId = new RegExp(`^${classId.trim()}$`, "i");
+    }
+
+    if (teacherEmail) {
+      query.teacherId = teacherEmail.trim();
+    }
+
+    const pipeline = [
+      { $match: query },
+      { $group: { _id: "$subjectName" } }
+    ];
+
+    const result = await routineCollection.aggregate(pipeline).toArray();
+    const subjects = result.map(item => item._id).filter(Boolean);
+
+    res.status(200).json({
+      success: true,
+      subjects: subjects || []
+    });
+  } catch (error) {
+    console.error("Error fetching routine subjects:", error);
+    res.status(500).json({ 
+      success: false, 
+      message: "Failed to fetch routine subjects" 
+    });
+  }
+});
 
 app.delete('/api/teacher/marks',verifyToken, async (req, res) => {
   try {
@@ -1617,6 +1781,186 @@ app.delete("/api/teacher/assignments/:id",verifyToken, async (req, res) => {
 });
 
 
+
+// app.get('/api/teacher/dashboard-stats', async (req, res) => {
+//   try {
+//     const { email } = req.query;
+
+//     if (!email) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Teacher email is required"
+//       });
+//     }
+//     // 1. Today's Classes
+//     const todayName = new Date().toLocaleDateString('en-US', {
+//       weekday: 'long'
+//     });
+
+//     let todaysClasses = 0;
+
+//     if (typeof routineCollection !== "undefined") {
+//       todaysClasses = await routineCollection.countDocuments({
+//         teacherId: email,
+//         day: todayName
+//       });
+//     }
+//     // 2. Total Students
+
+//     let totalStudents = 0;
+
+//     if (typeof usersCollection !== "undefined") {
+//       totalStudents = await usersCollection.countDocuments({
+//         role: "student"
+//       });
+//     }
+//     // ================================
+//     // 3. Today's Attendance Status
+//     let isAttendanceTaken = false;
+
+//     if (typeof attendanceCollection !== "undefined") {
+//       const todayStr = new Date().toISOString().split('T')[0];
+
+//       const todayAttendance =
+//         await attendanceCollection.findOne({
+//           teacherEmail: email,
+//           date: todayStr
+//         });
+
+//       isAttendanceTaken = !!todayAttendance;
+//     }
+//     // 4. Pending Marks
+//     let pendingMarks = 0;
+
+//     if (
+//       typeof marksCollection !== "undefined" &&
+//       typeof routineCollection !== "undefined"
+//     ) {
+
+//       // Get teacher's assigned routines
+//       const teacherRoutines = await routineCollection
+//         .find({
+//           teacherId: email
+//         })
+//         .project({
+//           classId: 1,
+//           className: 1,
+//           subjectName: 1
+//         })
+//         .toArray();
+
+
+//       // --------------------------------
+//       // Create unique Class + Subject
+//       // combinations
+//       const assignedSubjects = new Set();
+
+//       teacherRoutines.forEach((routine) => {
+
+//         const className =
+//           routine.classId ||
+//           routine.className;
+
+//         const subjectName =
+//           routine.subjectName;
+
+//         if (className && subjectName) {
+//           assignedSubjects.add(
+//             `${className}|||${subjectName}`
+//           );
+//         }
+//       });
+
+
+//       // Exams that teacher needs to submit
+//       const examTypes = [
+//         "First Term",
+//         "Midterm",
+//         "Final Exam"
+//       ];
+//       const submittedMarks = await marksCollection
+//         .find({
+//           teacherEmail: email
+//         })
+//         .project({
+//           classId: 1,
+//           subjectName: 1,
+//           examType: 1
+//         })
+//         .toArray();
+//       // Create Set of submitted
+//       // Class + Subject + Exam
+//       const submittedSet = new Set();
+//       submittedMarks.forEach((mark) => {
+
+//         if (
+//           mark.classId &&
+//           mark.subjectName &&
+//           mark.examType
+//         ) {
+
+//           submittedSet.add(
+//             `${mark.classId}|||${mark.subjectName}|||${mark.examType}`
+//           );
+
+//         }
+//       });
+//       // --------------------------------
+//       // Calculate Pending
+//       assignedSubjects.forEach((assignment) => {
+
+//         const [className, subjectName] =
+//           assignment.split("|||");
+
+//         examTypes.forEach((examType) => {
+
+//           const key =
+//             `${className}|||${subjectName}|||${examType}`;
+
+//           if (!submittedSet.has(key)) {
+//             pendingMarks++;
+//           }
+
+//         });
+
+//       });
+
+//     }
+//  // ================================
+//     // Final Response
+//     res.status(200).json({
+//       success: true,
+
+//       stats: {
+//         todaysClasses,
+//         totalStudents,
+//         pendingMarks,
+//         isAttendanceTaken
+//       }
+//     });
+
+//   } catch (error) {
+
+//     console.error(
+//       "Teacher Dashboard Stats Error:",
+//       error
+//     );
+
+//     res.status(500).json({
+//       success: false,
+//       message: "Failed to fetch dashboard stats",
+//       error: error.message
+//     });
+
+//   }
+// });
+
+
+
+
+//  my students list for teacher
+ 
+
 app.get('/api/teacher/dashboard-stats', async (req, res) => {
   try {
     const { email } = req.query;
@@ -1627,6 +1971,7 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
         message: "Teacher email is required"
       });
     }
+
     // 1. Today's Classes
     const todayName = new Date().toLocaleDateString('en-US', {
       weekday: 'long'
@@ -1640,15 +1985,45 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
         day: todayName
       });
     }
-    // 2. Total Students
 
     let totalStudents = 0;
 
-    if (typeof usersCollection !== "undefined") {
-      totalStudents = await usersCollection.countDocuments({
-        role: "student"
+    if (typeof usersCollection !== "undefined" && typeof routineCollection !== "undefined") {
+      const teacherRoutines = await routineCollection
+        .find({ teacherId: email })
+        .project({ classId: 1, group: 1 })
+        .toArray();
+
+      const classGroupFilters = [];
+      const checkedCombinations = new Set();
+
+      teacherRoutines.forEach((routine) => {
+        if (routine.classId) {
+          const comboKey = `${routine.classId}_${routine.group || "General"}`;
+          if (!checkedCombinations.has(comboKey)) {
+            checkedCombinations.add(comboKey);
+            const filterObj = { 
+              role: "student",
+              $or: [
+                { classId: routine.classId },
+                { class: routine.classId }
+              ]
+            };
+            if (routine.group) {
+              filterObj.group = routine.group;
+            }
+            classGroupFilters.push(filterObj);
+          }
+        }
       });
+
+      if (classGroupFilters.length > 0) {
+        totalStudents = await usersCollection.countDocuments({
+          $or: classGroupFilters
+        });
+      }
     }
+
     // ================================
     // 3. Today's Attendance Status
     let isAttendanceTaken = false;
@@ -1664,6 +2039,7 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
 
       isAttendanceTaken = !!todayAttendance;
     }
+
     // 4. Pending Marks
     let pendingMarks = 0;
 
@@ -1684,14 +2060,11 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
         })
         .toArray();
 
-
       // --------------------------------
-      // Create unique Class + Subject
-      // combinations
+      // Create unique Class + Subject combinations
       const assignedSubjects = new Set();
 
       teacherRoutines.forEach((routine) => {
-
         const className =
           routine.classId ||
           routine.className;
@@ -1706,13 +2079,13 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
         }
       });
 
-
       // Exams that teacher needs to submit
       const examTypes = [
         "First Term",
         "Midterm",
         "Final Exam"
       ];
+      
       const submittedMarks = await marksCollection
         .find({
           teacherEmail: email
@@ -1723,49 +2096,42 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
           examType: 1
         })
         .toArray();
-      // Create Set of submitted
-      // Class + Subject + Exam
+
+      // Create Set of submitted Class + Subject + Exam
       const submittedSet = new Set();
       submittedMarks.forEach((mark) => {
-
         if (
           mark.classId &&
           mark.subjectName &&
           mark.examType
         ) {
-
           submittedSet.add(
             `${mark.classId}|||${mark.subjectName}|||${mark.examType}`
           );
-
         }
       });
+
       // --------------------------------
       // Calculate Pending
       assignedSubjects.forEach((assignment) => {
-
         const [className, subjectName] =
           assignment.split("|||");
 
         examTypes.forEach((examType) => {
-
           const key =
             `${className}|||${subjectName}|||${examType}`;
 
           if (!submittedSet.has(key)) {
             pendingMarks++;
           }
-
         });
-
       });
-
     }
- // ================================
+
+    // ================================
     // Final Response
     res.status(200).json({
       success: true,
-
       stats: {
         todaysClasses,
         totalStudents,
@@ -1775,7 +2141,6 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
     });
 
   } catch (error) {
-
     console.error(
       "Teacher Dashboard Stats Error:",
       error
@@ -1786,12 +2151,10 @@ app.get('/api/teacher/dashboard-stats', async (req, res) => {
       message: "Failed to fetch dashboard stats",
       error: error.message
     });
-
   }
 });
 
-//  my students list for teacher
- 
+
 app.get('/api/teacher/my-students',verifyToken, async (req, res) => {
   try {
     const { teacherEmail } = req.query;
@@ -3247,9 +3610,146 @@ app.delete("/api/notifications/:id", verifyToken, async (req, res) => {
 });
 
 // accadimic result public page e 
+
+// app.get('/api/results', async (req, res) => {
+//   try {
+//     const { classId, examType, roll } = req.query;
+
+//     if (!classId || !examType || !roll) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Class, Exam Type and Roll/Student ID are required"
+//       });
+//     }
+
+//     // Roll/Student ID and Exam Type Search Case-Insensitive Regex Match
+//     const rollRegex = new RegExp(`^${roll.trim()}$`, "i");
+//     const examRegex = new RegExp(`^${examType.trim()}$`, "i");
+
+//     const result = await marksCollection.aggregate([
+//       {
+//         $match: {
+//           classId: classId.trim(),
+//           examType: { $regex: examRegex },$or: [
+//             { roll: { $regex: rollRegex } },
+//             { studentId: { $regex: rollRegex } }
+//           ]
+//         }
+//       },
+//       {
+//         $group: {
+//           _id: "$studentId",
+//           studentName: { $first: "$studentName" },
+//           roll: { $first: "$roll" },
+//           classId: { $first: "$classId" },
+//           examType: { $first: "$examType" },
+//           totalMarks: { $sum: "$obtainedMarks" },
+//           subjects: {
+//             $push: {
+//               subjectName: "$subjectName",
+//               obtainedMarks: "$obtainedMarks",
+//               teacherName: "$teacherName"
+//             }
+//           }
+//         }
+//       }
+//     ]).toArray();
+
+//     if (result.length === 0) {
+//       return res.status(404).json({
+//         success: false,
+//         message: "No result found for the provided information."
+//       });
+//     }
+
+//     res.status(200).json({
+//       success: true,
+//       data: result[0]
+//     });
+
+//   } catch (error) {
+//     console.error("Result fetch error:", error);
+//     res.status(500).json({ success: false, message: "Failed to fetch result" });
+//   }
+// });
+
+// app.get('/api/results', async (req, res) => {
+//   try {
+//     const { classId, examType, roll, group } = req.query;
+
+//     if (!classId || !examType || !roll) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Class, Exam Type and Roll/Student ID are required"
+//       });
+//     }
+
+//     const cleanRoll = roll.trim();
+//     const rollRegex = new RegExp(`^${cleanRoll}$`, "i");
+//     const examRegex = new RegExp(`^${examType.trim()}$`, "i");
+
+//     // Match conditions
+//     const matchQuery = {
+//       classId: classId.trim(),
+//       examType: { $regex: examRegex },
+//       status: "Published",
+//       $or: [
+//         { roll: { $regex: rollRegex } },
+//         { studentId: { $regex: rollRegex } }
+//       ]
+//     };
+
+//     // Group select করা থাকলে ফিল্টারে যোগ করবে
+//     if (group && group !== "All" && group !== "General") {
+//       matchQuery.group = group.trim();
+//     }
+
+//     const result = await marksCollection.aggregate([
+//       {
+//         $match: matchQuery
+//       },
+//       {
+//         $group: {
+//           _id: "$studentId",
+//           studentName: { $first: "$studentName" },
+//           roll: { $first: "$roll" },
+//           classId: { $first: "$classId" },
+//           group: { $first: "$group" },
+//           examType: { $first: "$examType" },
+//           totalMarks: { $sum: "$obtainedMarks" },
+//           subjects: {
+//             $push: {
+//               subjectName: "$subjectName",
+//               obtainedMarks: "$obtainedMarks",
+//               teacherName: "$teacherName"
+//             }
+//           }
+//         }
+//       }
+//     ]).toArray();
+
+//     if (result.length === 0) {
+//       return res.status(404).json({
+//         success: false,
+//         message: "Result not found or not published yet by the administration."
+//       });
+//     }
+
+//     res.status(200).json({
+//       success: true,
+//       data: result[0]
+//     });
+
+//   } catch (error) {
+//     console.error("Result fetch error:", error);
+//     res.status(500).json({ success: false, message: "Failed to fetch result" });
+//   }
+// });
+
+
 app.get('/api/results', async (req, res) => {
   try {
-    const { classId, examType, roll } = req.query;
+    const { classId, examType, roll, group } = req.query;
 
     if (!classId || !examType || !roll) {
       return res.status(400).json({
@@ -3258,49 +3758,71 @@ app.get('/api/results', async (req, res) => {
       });
     }
 
-    // Roll/Student ID and Exam Type Search Case-Insensitive Regex Match
-    const rollRegex = new RegExp(`^${roll.trim()}$`, "i");
+    const cleanRoll = roll.trim();
+    const rollRegex = new RegExp(`^${cleanRoll}$`, "i");
     const examRegex = new RegExp(`^${examType.trim()}$`, "i");
+    const targetClass = classId.trim();
+    const targetGroup = group ? group.trim() : "General";
 
-    const result = await marksCollection.aggregate([
-      {
-        $match: {
-          classId: classId.trim(),
-          examType: { $regex: examRegex },$or: [
-            { roll: { $regex: rollRegex } },
-            { studentId: { $regex: rollRegex } }
-          ]
-        }
-      },
-      {
-        $group: {
-          _id: "$studentId",
-          studentName: { $first: "$studentName" },
-          roll: { $first: "$roll" },
-          classId: { $first: "$classId" },
-          examType: { $first: "$examType" },
-          totalMarks: { $sum: "$obtainedMarks" },
-          subjects: {
-            $push: {
-              subjectName: "$subjectName",
-              obtainedMarks: "$obtainedMarks",
-              teacherName: "$teacherName"
-            }
-          }
-        }
-      }
-    ]).toArray();
+    // ১. routineCollection থেকে ওই ক্লাস ও গ্রুপের মোট ইউনিক সাবজেক্ট সংখ্যা বের করা
+    const routineSubjects = await routineCollection.distinct("subjectName", { 
+      classId: targetClass,
+      $or: [
+        { group: targetGroup }, 
+        { group: "General" }, 
+        { group: { $exists: false } }
+      ]
+    });
 
-    if (result.length === 0) {
+    const totalClassSubjectsCount = routineSubjects.length;
+
+    // ২. স্টুডেন্টের সব পাবলিশড মার্কস রেকর্ড খোঁজা
+    const publishedMarks = await marksCollection.find({
+      classId: targetClass,
+      examType: { $regex: examRegex },
+      status: "Published",
+      $or: [
+        { roll: { $regex: rollRegex } },
+        { studentId: { $regex: rollRegex } }
+      ]
+    }).toArray();
+
+    if (publishedMarks.length === 0) {
       return res.status(404).json({
         success: false,
-        message: "No result found for the provided information."
+        message: "No published result found for the provided student roll/ID."
       });
     }
 
+    // ৩. রুটিনের মোট সাবজেক্টের সাথে পাবলিশড সাবজেক্টের সংখ্যা মেলানো
+    if (totalClassSubjectsCount > 0 && publishedMarks.length < totalClassSubjectsCount) {
+      return res.status(403).json({
+        success: false,
+        message: `Term result is incomplete! (${publishedMarks.length}/${totalClassSubjectsCount} subjects published). Full marksheet will be available once all subjects are published by Admin.`
+      });
+    }
+
+    // ৪. সব সাবজেক্টের রেজাল্ট পাবলিশড থাকলে রেসপন্স পাঠানো
+    const studentInfo = publishedMarks[0];
+    const totalObtainedMarks = publishedMarks.reduce((sum, item) => sum + (Number(item.obtainedMarks) || 0), 0);
+
+    const formattedResult = {
+      studentName: studentInfo.studentName,
+      roll: studentInfo.roll,
+      classId: studentInfo.classId,
+      group: studentInfo.group || "General",
+      examType: studentInfo.examType,
+      totalMarks: totalObtainedMarks,
+      subjects: publishedMarks.map(item => ({
+        subjectName: item.subjectName,
+        obtainedMarks: item.obtainedMarks,
+        teacherName: item.teacherName
+      }))
+    };
+
     res.status(200).json({
       success: true,
-      data: result[0]
+      data: formattedResult
     });
 
   } catch (error) {
@@ -3309,6 +3831,335 @@ app.get('/api/results', async (req, res) => {
   }
 });
 
+
+
+// ডিজিটাল লাইব্রেরি jonno use kortesi 
+
+// ১. নতুন ক্যাটেগরি তৈরি করা (Duplicate Name & Slug Prevention সহ)
+app.post('/api/library/categories', verifyToken, async (req, res) => {
+  try {
+    const { name, slug, description, isActive } = req.body;
+
+    if (!name) {
+      return res.status(400).json({ success: false, message: "Category name is required." });
+    }
+
+    const trimmedName = name.trim();
+    const formattedSlug = (slug ? slug.trim() : trimmedName)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)+/g, '');
+
+    // ডুপ্লিকেট চেক
+    const existing = await libraryCategoryCollection.findOne({
+      $or: [{ name: new RegExp(`^${trimmedName}$`, "i") }, { slug: formattedSlug }]
+    });
+
+    if (existing) {
+      return res.status(400).json({ success: false, message: "Category name or slug already exists." });
+    }
+
+    const newCategory = {
+      name: trimmedName,
+      slug: formattedSlug,
+      description: description ? description.trim() : "",
+      isActive: isActive !== undefined ? isActive : true,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    const result = await libraryCategoryCollection.insertOne(newCategory);
+    res.status(201).json({ success: true, message: "Category created successfully", categoryId: result.insertedId });
+  } catch (error) {
+    console.error("Error creating category:", error); // টার্মিনালে এই লগটি চেক করুন
+    res.status(500).json({ success: false, message: "Failed to create category", error: error.message });
+  }
+});
+
+// ২. সব ক্যাটেগরি ফেচ করা (Search অপশন সহ)
+app.get('/api/library/categories', async (req, res) => {
+  try {
+    const { search } = req.query;
+    const query = {};
+
+    if (search) {
+      query.name = { $regex: search.trim(), $options: "i" };
+    }
+
+    const categories = await libraryCategoryCollection.find(query).sort({ createdAt: -1 }).toArray();
+    res.status(200).json({ success: true, categories });
+  } catch (error) {
+    console.error("Error fetching categories:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch categories" });
+  }
+});
+
+// ৩. ক্যাটেগরি আপডেট করা
+app.patch('/api/library/categories/:id', verifyToken, async (req, res) => {
+  try {
+    const categoryId = req.params.id;
+    const { name, slug, description, isActive } = req.body; // slug এখানে রিসিভ করা হলো
+
+    const updateData = { updatedAt: new Date() };
+    if (isActive !== undefined) updateData.isActive = isActive;
+    if (description !== undefined) updateData.description = description.trim();
+
+    // যদি নাম বা স্লাগ পাঠানো হয়
+    if (name || slug) {
+      const trimmedName = name ? name.trim() : "";
+      
+      // যদি ইউজার স্লাগ পাঠায় সেটি ব্যবহার হবে, না হলে নাম থেকে জেনারেট হবে
+      const formattedSlug = (slug ? slug.trim() : trimmedName)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/(^-|-$)+/g, '');
+
+      // অন্য কোনো ক্যাটেগরির সাথে নাম বা স্লাগের ডুপ্লিকেট চেক
+      const queryFilter = {
+        _id: { $ne: new ObjectId(categoryId) },
+        $or: []
+      };
+
+      if (trimmedName) {
+        queryFilter.$or.push({ name: new RegExp(`^${trimmedName}$`, "i") });
+      }
+      if (formattedSlug) {
+        queryFilter.$or.push({ slug: formattedSlug });
+      }
+
+      const existing = await libraryCategoryCollection.findOne(queryFilter);
+
+      if (existing) {
+        return res.status(400).json({ success: false, message: "Category name or slug already exists." });
+      }
+
+      if (trimmedName) updateData.name = trimmedName;
+      if (formattedSlug) updateData.slug = formattedSlug;
+    }
+
+    const result = await libraryCategoryCollection.updateOne(
+      { _id: new ObjectId(categoryId) },
+      { $set: updateData }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ success: false, message: "Category not found." });
+    }
+
+    res.status(200).json({ success: true, message: "Category updated successfully" });
+  } catch (error) {
+    console.error("Error updating category:", error);
+    res.status(500).json({ success: false, message: "Failed to update category", error: error.message });
+  }
+});
+
+// ৪. ক্যাটেগরি স্ট্যাটাস (Active/Inactive) টগল করা
+app.patch('/api/library/categories/status/:id', verifyToken, async (req, res) => {
+  try {
+    const categoryId = req.params.id;
+    const category = await libraryCategoryCollection.findOne({ _id: new ObjectId(categoryId) });
+
+    if (!category) {
+      return res.status(404).json({ success: false, message: "Category not found." });
+    }
+
+    const newStatus = !category.isActive;
+    await libraryCategoryCollection.updateOne(
+      { _id: new ObjectId(categoryId) },
+      { $set: { isActive: newStatus, updatedAt: new Date() } }
+    );
+
+    res.status(200).json({ success: true, message: `Category status updated to ${newStatus ? 'Active' : 'Inactive'}` });
+  } catch (error) {
+    console.error("Error toggling category status:", error);
+    res.status(500).json({ success: false, message: "Failed to update category status" });
+  }
+});
+
+// ৫. ক্যাটেগরি ডিলিট করা (বই থাকলে ডিলিট করতে না দেওয়া)
+app.delete('/api/library/categories/:id', verifyToken, async (req, res) => {
+  try {
+    const categoryId = req.params.id;
+
+    // চেক করা এই ক্যাটেগরির অধীনে কোনো বই আছে কি না
+    const booksCount = await libraryCollection.countDocuments({ categoryId: new ObjectId(categoryId) });
+    if (booksCount > 0) {
+      return res.status(400).json({ 
+        success: false, 
+        message: `Cannot delete! There are ${booksCount} books associated with this category.` 
+      });
+    }
+
+    const result = await libraryCategoryCollection.deleteOne({ _id: new ObjectId(categoryId) });
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ success: false, message: "Category not found." });
+    }
+
+    res.status(200).json({ success: true, message: "Category deleted successfully" });
+  } catch (error) {
+    console.error("Error deleting category:", error);
+    res.status(500).json({ success: false, message: "Failed to delete category" });
+  }
+});
+
+
+// ১. নতুন বই তৈরি করা (POST)
+app.post('/api/library/books', verifyToken, async (req, res) => {
+  try {
+    const { title, author, categoryId, className, subject, coverImage, pdfUrl, description, isActive } = req.body;
+
+    if (!title || !author || !categoryId || !className || !subject || !pdfUrl) {
+      return res.status(400).json({ success: false, message: "Required fields (Title, Author, Category, Class, Subject, PDF) are missing." });
+    }
+
+    const newBook = {
+      title: title.trim(),
+      author: author.trim(),
+      categoryId: new ObjectId(categoryId),
+      className: className.trim(),
+      subject: subject.trim(),
+      coverImage: coverImage ? coverImage.trim() : "",
+      pdfUrl: pdfUrl.trim(),
+      description: description ? description.trim() : "",
+      isActive: isActive !== undefined ? isActive : true,
+      createdAt: new Date(),
+      updatedAt: new Date()
+    };
+
+    const result = await libraryCollection.insertOne(newBook);
+    res.status(201).json({ success: true, message: "Book added successfully!", bookId: result.insertedId });
+  } catch (error) {
+    console.error("Error creating book:", error);
+    res.status(500).json({ success: false, message: "Failed to add book", error: error.message });
+  }
+});
+
+// ২. সব বই ফেচ করা (Search, Category, Class, Subject ফিল্টার ও Pagination সহ) (GET)
+app.get('/api/library/books', async (req, res) => {
+  try {
+    const { search, categoryId, className, subject, page = 1, limit = 10 } = req.query;
+    const query = {};
+
+    if (search) {
+      query.$or = [
+        { title: { $regex: search.trim(), $options: "i" } },
+        { author: { $regex: search.trim(), $options: "i" } }
+      ];
+    }
+
+    if (categoryId) {
+      query.categoryId = new ObjectId(categoryId);
+    }
+
+    if (className) {
+      query.className = className.trim();
+    }
+
+    if (subject) {
+      query.subject = { $regex: subject.trim(), $options: "i" };
+    }
+
+    const skip = (parseInt(page) - 1) * parseInt(limit);
+
+    // Aggregation পাইপলাইন ব্যবহার করে ক্যাটেগরি ডিটেলস যুক্ত করা (Lookup)
+    const pipeline = [
+      { $match: query },
+      {
+        $lookup: {
+          from: "libraryCategoryCollection",
+          localField: "categoryId",
+          foreignField: "_id",
+          as: "categoryDetails"
+        }
+      },
+      { $unwind: { path: "$categoryDetails", preserveNullAndEmptyArrays: true } },
+      { $sort: { createdAt: -1 } },
+      { $skip: skip },
+      { $limit: parseInt(limit) }
+    ];
+
+    const books = await libraryCollection.aggregate(pipeline).toArray();
+    const totalBooks = await libraryCollection.countDocuments(query);
+
+    res.status(200).json({
+      success: true,
+      books,
+      totalBooks,
+      totalPages: Math.ceil(totalBooks / parseInt(limit)),
+      currentPage: parseInt(page)
+    });
+  } catch (error) {
+    console.error("Error fetching books:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch books", error: error.message });
+  }
+});
+
+// ৩. নির্দিষ্ট একটি বইয়ের তথ্য আনা (GET by ID)
+app.get('/api/library/books/:id', async (req, res) => {
+  try {
+    const bookId = req.params.id;
+    const book = await libraryCollection.findOne({ _id: new ObjectId(bookId) });
+
+    if (!book) {
+      return res.status(404).json({ success: false, message: "Book not found." });
+    }
+
+    res.status(200).json({ success: true, book });
+  } catch (error) {
+    console.error("Error fetching single book:", error);
+    res.status(500).json({ success: false, message: "Failed to fetch book details", error: error.message });
+  }
+});
+
+// ৪. বই আপডেট করা (PATCH)
+app.patch('/api/library/books/:id', verifyToken, async (req, res) => {
+  try {
+    const bookId = req.params.id;
+    const { title, author, categoryId, className, subject, coverImage, pdfUrl, description, isActive } = req.body;
+
+    const updateData = { updatedAt: new Date() };
+    if (title) updateData.title = title.trim();
+    if (author) updateData.author = author.trim();
+    if (categoryId) updateData.categoryId = new ObjectId(categoryId);
+    if (className) updateData.className = className.trim();
+    if (subject) updateData.subject = subject.trim();
+    if (coverImage !== undefined) updateData.coverImage = coverImage.trim();
+    if (pdfUrl) updateData.pdfUrl = pdfUrl.trim();
+    if (description !== undefined) updateData.description = description.trim();
+    if (isActive !== undefined) updateData.isActive = isActive;
+
+    const result = await libraryCollection.updateOne(
+      { _id: new ObjectId(bookId) },
+      { $set: updateData }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).json({ success: false, message: "Book not found." });
+    }
+
+    res.status(200).json({ success: true, message: "Book updated successfully!" });
+  } catch (error) {
+    console.error("Error updating book:", error);
+    res.status(500).json({ success: false, message: "Failed to update book", error: error.message });
+  }
+});
+
+// ৫. বই ডিলিট করা (DELETE)
+app.delete('/api/library/books/:id', verifyToken, async (req, res) => {
+  try {
+    const bookId = req.params.id;
+    const result = await libraryCollection.deleteOne({ _id: new ObjectId(bookId) });
+
+    if (result.deletedCount === 0) {
+      return res.status(404).json({ success: false, message: "Book not found." });
+    }
+
+    res.status(200).json({ success: true, message: "Book deleted successfully!" });
+  } catch (error) {
+    console.error("Error deleting book:", error);
+    res.status(500).json({ success: false, message: "Failed to delete book", error: error.message });
+  }
+});
 
 
 
