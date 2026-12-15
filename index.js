@@ -28,10 +28,10 @@ const client = new MongoClient(uri, {
 });
 
 
-
 const JWKS = createRemoteJWKSet(
   new URL(`${process.env.BETTER_AUTH_URL}/api/auth/jwks`)
 );
+
 
 const verifyToken = async (req, res, next) => {
   const authHeader = req?.headers?.authorization;
@@ -59,6 +59,9 @@ const verifyToken = async (req, res, next) => {
   }
 };
 
+
+
+
 async function run() {
   try {
     // Connect the client to the server	(optional starting in v4.7)
@@ -80,6 +83,7 @@ async function run() {
     const notificationsCollection = db.collection("notifications");
     const libraryCategoryCollection = db.collection("libraryCategoryCollection");
     const libraryCollection = db.collection("libraryCollection");
+    const calendarCollection = db.collection("calendarCollection");
 
 async function generateApplicationId() {
   const currentYear = new Date().getFullYear();
@@ -110,16 +114,14 @@ async function createNotification({ recipientRole, recipientEmail, targetClass, 
 
 async function setupLibraryIndexes() {
   try {
-    // ১. ক্যাটেগরি কালেকশনের জন্য ইউনিক ইনডেক্স (ডুপ্লিকেট নাম বা স্লাগ প্রিভেন্ট করার জন্য)
     await libraryCategoryCollection.createIndex({ name: 1 }, { unique: true });
     await libraryCategoryCollection.createIndex({ slug: 1 }, { unique: true });
 
-    // ২. লাইব্রেরি কালেকশনের জন্য ইনডেক্স (ফাস্ট কুয়েরি ও ফিল্টারিংয়ের জন্য)
     await libraryCollection.createIndex({ categoryId: 1 });
     await libraryCollection.createIndex({ className: 1 });
     
-    // ৩. টাইটেল এবং অথরের ওপর টেক্সট ইনডেক্স (সার্চ অপ্টিমাইজেশনের জন্য)
-    await libraryCollection.createIndex({ title: "text", author: "text" });
+    
+    // await libraryCollection.createIndex({ title: "text", author: "text" });
 
     console.log("Digital Library collections and indexes initialized successfully.");
   } catch (error) {
@@ -127,8 +129,47 @@ async function setupLibraryIndexes() {
   }
 }
 
-// কানেকশন সাকসেসফুল হওয়ার পর এটি কল করতে হবে
+
 setupLibraryIndexes();
+
+
+const CALENDAR_TYPES = ["Exam", "Holiday", "Event", "Academic"];
+
+// "2027-02-21" ফরম্যাট এবং আসল তারিখ কিনা যাচাই
+const isValidDate = (value) => {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+};
+
+// শুধু অনুমোদিত ফিল্ডগুলোই ডাটাবেজে যাবে
+const validateCalendarEvent = (body = {}) => {
+  const text = (value) => (typeof value === "string" ? value.trim() : "");
+
+  const data = {
+    title: text(body.title),
+    description: text(body.description),
+    type: text(body.type),
+    startDate: text(body.startDate),
+    endDate: text(body.endDate) || text(body.startDate), // একদিনের ইভেন্ট
+    academicYear: text(body.academicYear),
+  };
+
+  if (!data.title) return { error: "Title is required." };
+  if (!CALENDAR_TYPES.includes(data.type)) return { error: "Invalid event type." };
+  if (!isValidDate(data.startDate) || !isValidDate(data.endDate)) {
+    return { error: "Valid start and end dates are required." };
+  }
+  if (data.endDate < data.startDate) {
+    return { error: "End date cannot be before start date." };
+  }
+  if (!/^\d{4}$/.test(data.academicYear)) {
+    return { error: "Valid academic year is required." };
+  }
+
+  return { data };
+};
+
 
 
     //  TASK 1.1: ADMIN STATS API
@@ -737,7 +778,7 @@ app.get('/api/admin/routine',verifyToken, async (req, res) => {
 
 
 // 3. PUT: Update Routine Entry
-app.put('/api/admin/routine/:id', verifyToken, async (req, res) => {
+app.put('/api/admin/routine/:id', verifyToken,  async (req, res) => {
   try {
     const { id } = req.params;
     const { teacherId, teacherName, day, subjectName, classId, group, startTime, endTime, roomNo } = req.body;
@@ -3709,142 +3750,6 @@ app.delete("/api/notifications/:id", verifyToken, async (req, res) => {
 
 // accadimic result public page e 
 
-// app.get('/api/results', async (req, res) => {
-//   try {
-//     const { classId, examType, roll } = req.query;
-
-//     if (!classId || !examType || !roll) {
-//       return res.status(400).json({
-//         success: false,
-//         message: "Class, Exam Type and Roll/Student ID are required"
-//       });
-//     }
-
-//     // Roll/Student ID and Exam Type Search Case-Insensitive Regex Match
-//     const rollRegex = new RegExp(`^${roll.trim()}$`, "i");
-//     const examRegex = new RegExp(`^${examType.trim()}$`, "i");
-
-//     const result = await marksCollection.aggregate([
-//       {
-//         $match: {
-//           classId: classId.trim(),
-//           examType: { $regex: examRegex },$or: [
-//             { roll: { $regex: rollRegex } },
-//             { studentId: { $regex: rollRegex } }
-//           ]
-//         }
-//       },
-//       {
-//         $group: {
-//           _id: "$studentId",
-//           studentName: { $first: "$studentName" },
-//           roll: { $first: "$roll" },
-//           classId: { $first: "$classId" },
-//           examType: { $first: "$examType" },
-//           totalMarks: { $sum: "$obtainedMarks" },
-//           subjects: {
-//             $push: {
-//               subjectName: "$subjectName",
-//               obtainedMarks: "$obtainedMarks",
-//               teacherName: "$teacherName"
-//             }
-//           }
-//         }
-//       }
-//     ]).toArray();
-
-//     if (result.length === 0) {
-//       return res.status(404).json({
-//         success: false,
-//         message: "No result found for the provided information."
-//       });
-//     }
-
-//     res.status(200).json({
-//       success: true,
-//       data: result[0]
-//     });
-
-//   } catch (error) {
-//     console.error("Result fetch error:", error);
-//     res.status(500).json({ success: false, message: "Failed to fetch result" });
-//   }
-// });
-
-// app.get('/api/results', async (req, res) => {
-//   try {
-//     const { classId, examType, roll, group } = req.query;
-
-//     if (!classId || !examType || !roll) {
-//       return res.status(400).json({
-//         success: false,
-//         message: "Class, Exam Type and Roll/Student ID are required"
-//       });
-//     }
-
-//     const cleanRoll = roll.trim();
-//     const rollRegex = new RegExp(`^${cleanRoll}$`, "i");
-//     const examRegex = new RegExp(`^${examType.trim()}$`, "i");
-
-//     // Match conditions
-//     const matchQuery = {
-//       classId: classId.trim(),
-//       examType: { $regex: examRegex },
-//       status: "Published",
-//       $or: [
-//         { roll: { $regex: rollRegex } },
-//         { studentId: { $regex: rollRegex } }
-//       ]
-//     };
-
-//     // Group select করা থাকলে ফিল্টারে যোগ করবে
-//     if (group && group !== "All" && group !== "General") {
-//       matchQuery.group = group.trim();
-//     }
-
-//     const result = await marksCollection.aggregate([
-//       {
-//         $match: matchQuery
-//       },
-//       {
-//         $group: {
-//           _id: "$studentId",
-//           studentName: { $first: "$studentName" },
-//           roll: { $first: "$roll" },
-//           classId: { $first: "$classId" },
-//           group: { $first: "$group" },
-//           examType: { $first: "$examType" },
-//           totalMarks: { $sum: "$obtainedMarks" },
-//           subjects: {
-//             $push: {
-//               subjectName: "$subjectName",
-//               obtainedMarks: "$obtainedMarks",
-//               teacherName: "$teacherName"
-//             }
-//           }
-//         }
-//       }
-//     ]).toArray();
-
-//     if (result.length === 0) {
-//       return res.status(404).json({
-//         success: false,
-//         message: "Result not found or not published yet by the administration."
-//       });
-//     }
-
-//     res.status(200).json({
-//       success: true,
-//       data: result[0]
-//     });
-
-//   } catch (error) {
-//     console.error("Result fetch error:", error);
-//     res.status(500).json({ success: false, message: "Failed to fetch result" });
-//   }
-// });
-
-
 app.get('/api/results', async (req, res) => {
   try {
     const { classId, examType, roll, group } = req.query;
@@ -4256,6 +4161,78 @@ app.delete('/api/library/books/:id', verifyToken, async (req, res) => {
   } catch (error) {
     console.error("Error deleting book:", error);
     res.status(500).json({ success: false, message: "Failed to delete book", error: error.message });
+  }
+});
+
+// admin celender colletion 
+app.get("/api/calendar", async (req, res) => {
+  try {
+    const { year } = req.query;
+    const query = typeof year === "string" ? { academicYear: year } : {};
+    const events = await calendarCollection.find(query).sort({ startDate: 1 }).toArray();
+    res.send({ success: true, events });
+  } catch (error) {
+    console.error("Calendar GET error:", error);
+    res.status(500).send({ success: false, message: "Failed to load calendar." });
+  }
+});
+
+// ===== 4. POST (Admin) =====
+app.post("/api/admin/calendar", verifyToken, async (req, res) => {
+  try {
+    const { data, error } = validateCalendarEvent(req.body);
+    if (error) return res.status(400).send({ success: false, message: error });
+
+    const result = await calendarCollection.insertOne({ ...data, createdAt: new Date() });
+    res.status(201).send({ success: true, insertedId: result.insertedId });
+  } catch (error) {
+    console.error("Calendar POST error:", error);
+    res.status(500).send({ success: false, message: "Failed to create event." });
+  }
+});
+
+// ===== 5. PATCH (Admin) - ফ্রন্টএন্ড থেকে পুরো ফর্মের ডাটা পাঠাতে হবে =====
+app.patch("/api/admin/calendar/:id", verifyToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ success: false, message: "Invalid event ID." });
+    }
+
+    const { data, error } = validateCalendarEvent(req.body);
+    if (error) return res.status(400).send({ success: false, message: error });
+
+    const result = await calendarCollection.updateOne(
+      { _id: new ObjectId(id) },
+      { $set: { ...data, updatedAt: new Date() } }
+    );
+
+    if (result.matchedCount === 0) {
+      return res.status(404).send({ success: false, message: "Event not found." });
+    }
+    res.send({ success: true, message: "Event updated." });
+  } catch (error) {
+    console.error("Calendar PATCH error:", error);
+    res.status(500).send({ success: false, message: "Failed to update event." });
+  }
+});
+
+// ===== 6. DELETE (Admin) =====
+app.delete("/api/admin/calendar/:id", verifyToken, async (req, res) => {
+  try {
+    const { id } = req.params;
+    if (!ObjectId.isValid(id)) {
+      return res.status(400).send({ success: false, message: "Invalid event ID." });
+    }
+
+    const result = await calendarCollection.deleteOne({ _id: new ObjectId(id) });
+    if (result.deletedCount === 0) {
+      return res.status(404).send({ success: false, message: "Event not found." });
+    }
+    res.send({ success: true, message: "Event deleted." });
+  } catch (error) {
+    console.error("Calendar DELETE error:", error);
+    res.status(500).send({ success: false, message: "Failed to delete event." });
   }
 });
 
