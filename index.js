@@ -33,33 +33,66 @@ const JWKS = createRemoteJWKSet(
 );
 
 
+// const verifyToken = async (req, res, next) => {
+//   const authHeader = req?.headers?.authorization;
+//   console.log("Authorization Header:", authHeader); // Debugging line
+//   if (!authHeader || !authHeader.startsWith('Bearer ')) {
+//     return res.status(401).send({ message: 'Unauthorized access: Missing token header' });
+//   }
+
+//   const token = authHeader.split(" ")[1];
+//   console.log("Extracted Token:", token); // Debugging line
+
+//   if (!token) {
+//     return res.status(401).send({ message: 'Unauthorized access: Token not found' });
+//   }
+
+//   try {
+//     const { payload } = await jwtVerify(token, JWKS);
+//     req.user = payload; 
+//     console.log("Verified User Payload:", payload); // 
+    
+//     next(); 
+//   } catch (error) {
+//     console.error("Token Verification Error:", error.message);
+//     return res.status(403).send({ message: 'Forbidden access: Invalid or expired token' });
+//   }
+// };
+
+
+
+const SAFE_METHODS = ["GET", "HEAD", "OPTIONS"];
+
 const verifyToken = async (req, res, next) => {
   const authHeader = req?.headers?.authorization;
-  console.log("Authorization Header:", authHeader); // Debugging line
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    return res.status(401).send({ message: 'Unauthorized access: Missing token header' });
+  if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    return res.status(401).send({ message: "Unauthorized access: Missing token header" });
   }
 
   const token = authHeader.split(" ")[1];
-  console.log("Extracted Token:", token); // Debugging line
-
   if (!token) {
-    return res.status(401).send({ message: 'Unauthorized access: Token not found' });
+    return res.status(401).send({ message: "Unauthorized access: Token not found" });
   }
 
   try {
     const { payload } = await jwtVerify(token, JWKS);
-    req.user = payload; 
-    console.log("Verified User Payload:", payload); // 
-    
-    next(); 
+    req.user = payload;
+
+    // Demo ইউজার শুধু দেখতে পারবে, কিছু বদলাতে পারবে না
+    if (payload.isDemo === true && !SAFE_METHODS.includes(req.method)) {
+      return res.status(403).send({
+        success: false,
+        isDemo: true,
+        message: "Not Allowed! You are in Read-Only Demo Mode.",
+      });
+    }
+
+    next();
   } catch (error) {
     console.error("Token Verification Error:", error.message);
-    return res.status(403).send({ message: 'Forbidden access: Invalid or expired token' });
+    return res.status(403).send({ message: "Forbidden access: Invalid or expired token" });
   }
 };
-
-
 
 
 async function run() {
