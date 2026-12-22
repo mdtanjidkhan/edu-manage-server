@@ -12,6 +12,8 @@
   "type": "commonjs",
   "dependencies": {
     "@better-auth/mongo-adapter": "^1.7.5",
+    "@upstash/ratelimit": "^2.2.4",
+    "@upstash/redis": "^1.41.1",
     "bcryptjs": "^3.0.3",
     "better-auth": "^1.7.5",
     "cors": "^2.8.6",

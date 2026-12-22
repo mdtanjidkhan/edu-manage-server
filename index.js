@@ -7,9 +7,58 @@ const { jwtVerify, createRemoteJWKSet } = require('jose-cjs');
 const PORT = process.env.PORT
 app.use(cors());
 app.use(express.json());
-const { getAuth } = require("./lib/auth");
+const crypto = require("crypto");
+const { getAuth, hashOtp } = require("./lib/auth"); 
+const { rateLimitMiddleware, createLimiter } = require("./rateLimit");
+
 const { ObjectId } = require('mongodb');
 const uri = process.env.MONGODB_SERVER_URL;
+
+
+
+
+// ===== limiter ও helper =====
+const otpRequestLimiter = rateLimitMiddleware({
+  name: "otp-request",
+  limit: 5,
+  windowSeconds: 15 * 60,
+  message: "অনেকবার চেষ্টা হয়েছে, ১৫ মিনিট পরে আবার করুন।",
+});
+
+const otpVerifyLimiter = rateLimitMiddleware({
+  name: "otp-verify",
+  limit: 10,
+  windowSeconds: 15 * 60,
+  message: "অনেকবার ভুল চেষ্টা হয়েছে, ১৫ মিনিট পরে আবার করুন।",
+});
+
+// একই ইমেইলে অনেক IP থেকে হামলা ঠেকাতে ইমেইল ধরেও সীমা
+const otpRequestEmailLimiter = createLimiter({
+  name: "otp-request-email",
+  limit: 3,
+  windowSeconds: 15 * 60,
+});
+const otpVerifyEmailLimiter = createLimiter({
+  name: "otp-verify-email",
+  limit: 10,
+  windowSeconds: 15 * 60,
+});
+
+// শুধু সাধারণ লেখা (string) গ্রহণ করা হবে, object বা array নয়
+const isText = (value, max) =>
+  typeof value === "string" && value.length > 0 && value.length <= max;
+
+const normalizeEmail = (value) => value.trim().toLowerCase();
+
+// findOneAndUpdate-এর ফলাফল mongodb ড্রাইভারের সংস্করণ অনুযায়ী আলাদা হয়
+const unwrap = (result) =>
+  result && typeof result === "object" && "lastErrorObject" in result
+    ? result.value
+    : result;
+
+const MAX_OTP_ATTEMPTS = 5;
+
+
 
 
 app.get('/favicon.ico', (req, res) => res.status(204).end());
@@ -31,33 +80,6 @@ const client = new MongoClient(uri, {
 const JWKS = createRemoteJWKSet(
   new URL(`${process.env.BETTER_AUTH_URL}/api/auth/jwks`)
 );
-
-
-// const verifyToken = async (req, res, next) => {
-//   const authHeader = req?.headers?.authorization;
-//   console.log("Authorization Header:", authHeader); // Debugging line
-//   if (!authHeader || !authHeader.startsWith('Bearer ')) {
-//     return res.status(401).send({ message: 'Unauthorized access: Missing token header' });
-//   }
-
-//   const token = authHeader.split(" ")[1];
-//   console.log("Extracted Token:", token); // Debugging line
-
-//   if (!token) {
-//     return res.status(401).send({ message: 'Unauthorized access: Token not found' });
-//   }
-
-//   try {
-//     const { payload } = await jwtVerify(token, JWKS);
-//     req.user = payload; 
-//     console.log("Verified User Payload:", payload); // 
-    
-//     next(); 
-//   } catch (error) {
-//     console.error("Token Verification Error:", error.message);
-//     return res.status(403).send({ message: 'Forbidden access: Invalid or expired token' });
-//   }
-// };
 
 
 
@@ -3179,86 +3201,235 @@ app.get('/api/notice', async (req, res) => {
 
 
 // 🚀 1. FORGOT PASSWORD API
-app.post('/api/auth/forgot-password', async (req, res) => {
+
+// app.post('/api/auth/forgot-password', async (req, res) => {
+//   try {
+//     const { email } = req.body;
+
+//     if (!email) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Email is required",
+//       });
+//     }
+
+//     const user = await usersCollection.findOne({ email });
+
+//     if (!user) {
+//       return res.status(200).json({
+//         success: true,
+//         message: "If the email exists, an OTP has been sent.",
+//       });
+//     }
+
+//     // Better Auth reset token generate করবে
+//     const auth = await getAuth();
+//     await auth.api.requestPasswordReset({
+//       body: {
+//         email,
+//         redirectTo: `${process.env.BETTER_AUTH_URL}/reset-password`,
+//       },
+//     });
+
+//     res.status(200).json({
+//       success: true,
+//       message: "An OTP has been sent to your email.",
+//     });
+
+//   } catch (error) {
+//     console.error("Forgot Password Error:", error);
+
+//     res.status(500).json({
+//       success: false,
+//       message: "Failed to send OTP email.",
+//     });
+//   }
+// });
+
+
+// // 🚀 2. RESET PASSWORD API
+// app.post('/api/auth/reset-password', async (req, res) => {
+//   try {
+//     const { email, otp, newPassword } = req.body;
+
+//     if (!email || !otp || !newPassword) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "All fields are required",
+//       });
+//     }
+
+//     // OTP + expiry check
+//     const user = await usersCollection.findOne({
+//       email,
+//       resetOtp: otp,
+//       resetOtpExpires: { $gt: new Date() },
+//     });
+
+//     if (!user) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Invalid or expired OTP!",
+//       });
+//     }
+
+//     // Better Auth reset token
+//     if (!user.resetPasswordToken) {
+//       return res.status(400).json({
+//         success: false,
+//         message: "Password reset token not found or expired.",
+//       });
+//     }
+
+//     //  Better Auth দিয়ে আসল password reset
+//     const auth = await getAuth();
+//     await auth.api.resetPassword({
+//       body: {
+//         newPassword,
+//         token: user.resetPasswordToken,
+//       },
+//     });
+
+//     // OTP + token remove
+//     await usersCollection.updateOne(
+//       { _id: user._id },
+//       {
+//         $unset: {
+//           resetOtp: "",
+//           resetOtpExpires: "",
+//           resetPasswordToken: "",
+//         },
+//         $set: {
+//           updatedAt: new Date(),
+//         },
+//       }
+//     );
+
+//     res.status(200).json({
+//       success: true,
+//       message: "Password reset successful!",
+//     });
+
+//   } catch (error) {
+//     console.error("Reset Password Error:", error);
+
+//     res.status(500).json({
+//       success: false,
+//       message: "Failed to reset password.",
+//     });
+//   }
+// });
+
+
+// ===== paste-2: আগের forgot-password ও reset-password রুট মুছে এই জায়গায় বসান =====
+
+// FORGOT PASSWORD API
+app.post("/api/auth/forgot-password", otpRequestLimiter, async (req, res) => {
   try {
-    const { email } = req.body;
+    const { email } = req.body || {};
 
-    if (!email) {
-      return res.status(400).json({
+    if (!isText(email, 254)) {
+      return res.status(400).json({ success: false, message: "Email is required" });
+    }
+
+    const cleanEmail = normalizeEmail(email);
+
+    const emailLimit = await otpRequestEmailLimiter(cleanEmail);
+    if (!emailLimit.success) {
+      res.set("Retry-After", String(emailLimit.retryAfter));
+      return res.status(429).json({
         success: false,
-        message: "Email is required",
+        message: "অনেকবার চেষ্টা হয়েছে, ১৫ মিনিট পরে আবার করুন।",
       });
     }
 
-    const user = await usersCollection.findOne({ email });
+    // ইমেইল আছে কি নেই, উত্তরে বোঝা যাবে না
+    const genericResponse = {
+      success: true,
+      message: "If the email exists, an OTP has been sent.",
+    };
 
-    if (!user) {
-      return res.status(200).json({
-        success: true,
-        message: "If the email exists, an OTP has been sent.",
-      });
+    const user = await usersCollection.findOne({ email: cleanEmail });
+
+    // demo অ্যাকাউন্টের পাসওয়ার্ড রিসেট হবে না
+    if (!user || user.isDemo === true) {
+      return res.status(200).json(genericResponse);
     }
 
-    // Better Auth reset token generate করবে
     const auth = await getAuth();
     await auth.api.requestPasswordReset({
       body: {
-        email,
+        email: cleanEmail,
         redirectTo: `${process.env.BETTER_AUTH_URL}/reset-password`,
       },
     });
 
-    res.status(200).json({
-      success: true,
-      message: "An OTP has been sent to your email.",
-    });
-
+    return res.status(200).json(genericResponse);
   } catch (error) {
-    console.error("Forgot Password Error:", error);
-
-    res.status(500).json({
-      success: false,
-      message: "Failed to send OTP email.",
-    });
+    console.error("Forgot Password Error:", error.message);
+    return res.status(500).json({ success: false, message: "Failed to send OTP email." });
   }
 });
 
-
-// 🚀 2. RESET PASSWORD API
-app.post('/api/auth/reset-password', async (req, res) => {
+// RESET PASSWORD API
+app.post("/api/auth/reset-password", otpVerifyLimiter, async (req, res) => {
   try {
-    const { email, otp, newPassword } = req.body;
+    const { email, otp, newPassword } = req.body || {};
 
-    if (!email || !otp || !newPassword) {
+    if (!isText(email, 254) || !isText(otp, 6) || !isText(newPassword, 128)) {
+      return res.status(400).json({ success: false, message: "All fields are required" });
+    }
+    if (!/^\d{6}$/.test(otp)) {
+      return res.status(400).json({ success: false, message: "Invalid or expired OTP!" });
+    }
+    if (newPassword.length < 8) {
       return res.status(400).json({
         success: false,
-        message: "All fields are required",
+        message: "Password must be at least 8 characters.",
       });
     }
 
-    // OTP + expiry check
-    const user = await usersCollection.findOne({
-      email,
-      resetOtp: otp,
-      resetOtpExpires: { $gt: new Date() },
-    });
+    const cleanEmail = normalizeEmail(email);
 
-    if (!user) {
-      return res.status(400).json({
+    const emailLimit = await otpVerifyEmailLimiter(cleanEmail);
+    if (!emailLimit.success) {
+      res.set("Retry-After", String(emailLimit.retryAfter));
+      return res.status(429).json({
         success: false,
-        message: "Invalid or expired OTP!",
+        message: "অনেকবার ভুল চেষ্টা হয়েছে, ১৫ মিনিট পরে আবার করুন।",
       });
     }
 
-    // Better Auth reset token
-    if (!user.resetPasswordToken) {
-      return res.status(400).json({
-        success: false,
-        message: "Password reset token not found or expired.",
-      });
+    // প্রতিটি চেষ্টা আগে গণনা হয়, ৫ বারের বেশি OTP মেলানো যাবে না
+    const user = unwrap(
+      await usersCollection.findOneAndUpdate(
+        {
+          email: cleanEmail,
+          resetOtpExpires: { $gt: new Date() },
+          $or: [
+            { resetOtpAttempts: { $lt: MAX_OTP_ATTEMPTS } },
+            { resetOtpAttempts: { $exists: false } },
+          ],
+        },
+        { $inc: { resetOtpAttempts: 1 } },
+        { returnDocument: "before" }
+      )
+    );
+
+    if (!user || user.isDemo === true || !user.resetOtp || !user.resetPasswordToken) {
+      return res.status(400).json({ success: false, message: "Invalid or expired OTP!" });
     }
 
-    //  Better Auth দিয়ে আসল password reset
+    const expected = Buffer.from(String(user.resetOtp));
+    const given = Buffer.from(hashOtp(otp));
+    const otpMatches =
+      expected.length === given.length && crypto.timingSafeEqual(expected, given);
+
+    if (!otpMatches) {
+      return res.status(400).json({ success: false, message: "Invalid or expired OTP!" });
+    }
+
+    // Better Auth দিয়ে আসল password reset
     const auth = await getAuth();
     await auth.api.resetPassword({
       body: {
@@ -3267,33 +3438,24 @@ app.post('/api/auth/reset-password', async (req, res) => {
       },
     });
 
-    // OTP + token remove
+    // OTP, token ও গণনা মুছে ফেলা
     await usersCollection.updateOne(
       { _id: user._id },
       {
         $unset: {
           resetOtp: "",
           resetOtpExpires: "",
+          resetOtpAttempts: "",
           resetPasswordToken: "",
         },
-        $set: {
-          updatedAt: new Date(),
-        },
+        $set: { updatedAt: new Date() },
       }
     );
 
-    res.status(200).json({
-      success: true,
-      message: "Password reset successful!",
-    });
-
+    return res.status(200).json({ success: true, message: "Password reset successful!" });
   } catch (error) {
-    console.error("Reset Password Error:", error);
-
-    res.status(500).json({
-      success: false,
-      message: "Failed to reset password.",
-    });
+    console.error("Reset Password Error:", error.message);
+    return res.status(500).json({ success: false, message: "Failed to reset password." });
   }
 });
 
