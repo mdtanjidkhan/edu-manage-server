@@ -9,6 +9,7 @@ const hasUpstash = Boolean(
 const redis = hasUpstash ? Redis.fromEnv() : null;
 const memoryStore = new Map();
 
+
 const getClientIp = (req) => {
   const forwarded = req.headers["x-forwarded-for"];
   if (typeof forwarded === "string" && forwarded) return forwarded.split(",")[0].trim();
@@ -67,8 +68,9 @@ const createLimiter = ({ name, limit, windowSeconds }) => {
 const rateLimitMiddleware = ({ name, limit, windowSeconds, message }) => {
   const check = createLimiter({ name, limit, windowSeconds });
 
-  return async (req, res, next) => {
+  return async (req, res, next) => { 
     const { success, retryAfter } = await check(getClientIp(req));
+   
     if (!success) {
       res.set("Retry-After", String(retryAfter));
       return res.status(429).send({

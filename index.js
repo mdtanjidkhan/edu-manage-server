@@ -5,11 +5,21 @@ require('dotenv').config()
 const { MongoClient, ServerApiVersion} = require('mongodb');
 const { jwtVerify, createRemoteJWKSet } = require('jose-cjs');
 const PORT = process.env.PORT
+const { rateLimitMiddleware, createLimiter } = require("./rateLimit");
 app.use(cors());
 app.use(express.json());
+app.use(
+  "/api",
+  rateLimitMiddleware({
+    name: "api",
+    limit: 100,
+    windowSeconds: 60,
+    message: "অনেক বেশি রিকোয়েস্ট হয়েছে, কিছুক্ষণ পরে আবার করুন।",
+  })
+);
 const crypto = require("crypto");
 const { getAuth, hashOtp } = require("./lib/auth"); 
-const { rateLimitMiddleware, createLimiter } = require("./rateLimit");
+
 
 const { ObjectId } = require('mongodb');
 const uri = process.env.MONGODB_SERVER_URL;
